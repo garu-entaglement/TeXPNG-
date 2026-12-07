@@ -261,6 +261,10 @@
     .ink-hint { font-size: 12px; color: var(--muted); margin: 5px 0; }
     #ink-result { width: 100%; min-height: 58px; border: 1px solid #ddd6ee; border-radius: 8px; padding: 8px; }
     #ink-candidates { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+    .ink-ai-button { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .ink-ai-button:hover { background: var(--accent-hover); color: #fff; }
+    .ink-actions button:disabled { opacity: .5; cursor: default; }
+    .ink-ai-progress { width: 100%; height: 8px; accent-color: var(--accent); display: block; }
 
     .preview-stage {
       flex: 1;
@@ -778,11 +782,14 @@
           </div>
           <textarea id="formula" placeholder="たとえば x + 2 = 5" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" maxlength="4000"></textarea>
           <div class="hand-panel" id="hand-panel" hidden>
-            <p class="ink-hint">マウス・指・ペンで、記号を少し離して書いてください。簡易認識なので候補を確認して修正できます。</p>
+            <p class="ink-hint">マウス・指・ペンで数式を描いてください。</p>
             <canvas id="ink-canvas" width="900" height="340" aria-label="手書き入力欄"></canvas>
-            <div class="ink-actions"><button type="button" class="guide-button" id="ink-undo">一画戻す</button><button type="button" class="guide-button" id="ink-clear">消去</button><button type="button" class="guide-button" id="ink-recognize">数式を認識</button></div>
-            <p class="ink-hint" id="ink-status" role="status">基本的な文字・数字・記号、分数、上付き文字に対応。</p>
+            <div class="ink-actions"><button type="button" class="guide-button" id="ink-undo">一画戻す</button><button type="button" class="guide-button" id="ink-clear">消去</button><button type="button" class="guide-button ink-ai-button" id="ink-ai">✦ AI認識</button><button type="button" class="guide-button" id="ink-recognize">軽量認識</button><button type="button" class="guide-button" id="ink-ai-cancel" hidden>中止</button></div>
+            <p class="ink-hint" id="ink-ai-status" role="status">AIは初回のみモデル約390MBをダウンロード。Wi-Fi推奨。数式画像は端末内で処理します。</p>
+            <progress class="ink-ai-progress" id="ink-ai-progress" aria-label="AIモデルの読み込み状況" max="100" hidden></progress>
+            <p class="ink-hint" id="ink-status" role="status">軽量認識はネット接続不要です。</p>
             <div id="ink-candidates"></div>
+            <div class="ink-actions" id="ink-learning" hidden><button type="button" class="guide-button" id="ink-learn">修正した字形を学習</button><button type="button" class="guide-button" id="ink-forget">学習をリセット</button></div>
             <textarea id="ink-result" aria-label="認識したTeX" placeholder="認識結果をここで修正できます" spellcheck="false"></textarea>
             <div class="ink-actions"><button type="button" class="guide-button" id="ink-insert">カーソル位置に挿入</button><button type="button" class="guide-button" id="ink-replace">入力欄を置換</button></div>
           </div>
@@ -1360,6 +1367,7 @@
       document.getElementById('mode-hand').setAttribute('aria-pressed', String(handwriting));
       for (const id of ['typed-tools','typed-toolbar','formula','typed-examples']) document.getElementById(id).hidden = handwriting;
       document.getElementById('hand-panel').hidden = !handwriting;
+      document.dispatchEvent(new CustomEvent('handwriting-mode', {detail: handwriting}));
     }
     document.getElementById('mode-type').onclick = () => setInputMode(false);
     document.getElementById('mode-hand').onclick = () => setInputMode(true);
@@ -1369,6 +1377,83 @@
       const canvas = document.getElementById('ink-canvas'), ctx = canvas.getContext('2d');
       const result = document.getElementById('ink-result'), status = document.getElementById('ink-status'), candidateBox = document.getElementById('ink-candidates');
       let strokes = [], active = null, pointer = null, model = null;
+      const aiButton=document.getElementById('ink-ai'), aiCancel=document.getElementById('ink-ai-cancel'), aiStatus=document.getElementById('ink-ai-status'), aiProgress=document.getElementById('ink-ai-progress');
+      const aiInitial='AIは初回のみモデル約390MBをダウンロード。Wi-Fi推奨。数式画像は端末内で処理します。';
+      let aiWorker=null,aiBusy=false,aiReady=false,requestId=0,workerUrl=null;
+      function aiWorkerMain(){
+        let recognizer=null,RawImage=null,loading=null;
+        async function load(){
+          if(recognizer)return recognizer;
+          if(!loading)loading=(async()=>{
+            const lib=await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1');
+            RawImage=lib.RawImage;
+            lib.env.allowLocalModels=false;
+            lib.env.useBrowserCache=true;
+            // GitHub Pages does not require cross-origin isolation. A single
+            // WASM thread runs inside this worker, leaving the UI responsive.
+            if(lib.env.backends.onnx?.wasm){lib.env.backends.onnx.wasm.numThreads=1;lib.env.backends.onnx.wasm.proxy=false;}
+            recognizer=await lib.pipeline('image-to-text','onnx-community/latex_finetuned-ONNX',{
+              device:'wasm',dtype:'q8',progress_callback:p=>self.postMessage({type:'progress',progress:p})
+            });
+            self.postMessage({type:'ready'});return recognizer;
+          })().catch(error=>{loading=null;throw error;});
+          return loading;
+        }
+        self.onmessage=async({data:msg})=>{
+          if(msg.type!=='recognize')return;
+          try{
+            const pipe=await load();self.postMessage({type:'running',id:msg.id});
+            const image=new RawImage(new Uint8ClampedArray(msg.pixels),msg.width,msg.height,3);
+            const output=await pipe(image,{max_new_tokens:128,do_sample:false,num_beams:1,use_cache:false});
+            const latex=Array.isArray(output)?output[0]?.generated_text:output?.generated_text;
+            if(typeof latex!=='string'||!latex.trim())throw new Error('モデルの結果が空です');
+            self.postMessage({type:'result',id:msg.id,latex});
+          }catch(error){self.postMessage({type:'error',id:msg.id,message:String(error?.message||error)});}
+        };
+      }
+      function setAiBusy(busy){aiBusy=busy;aiCancel.hidden=!busy;aiButton.disabled=busy;result.readOnly=busy;for(const id of ['ink-undo','ink-clear','ink-recognize','ink-insert','ink-replace','ink-learn','ink-forget'])document.getElementById(id).disabled=busy;canvas.style.cursor=busy?'wait':'crosshair';if(!busy)aiProgress.hidden=true;}
+      function disposeAI(message=aiInitial){requestId++;if(aiWorker)aiWorker.terminate();if(workerUrl)URL.revokeObjectURL(workerUrl);aiWorker=null;workerUrl=null;aiReady=false;aiProgress.removeAttribute('value');setAiBusy(false);aiStatus.textContent=message;}
+      function createAI(){
+        if(aiWorker)return aiWorker;
+        const workerSource='('+aiWorkerMain.toString()+')();';workerUrl=URL.createObjectURL(new Blob([workerSource],{type:'text/javascript'}));
+        const w=new Worker(workerUrl,{type:'module',name:'tex-studio-math-ocr'});aiWorker=w;
+        const progressFiles=new Map();
+        w.onmessage=({data:m})=>{
+          if(aiWorker!==w||!aiBusy)return;
+          if(m.type==='progress'){
+            const p=m.progress||{};
+            if(p.status==='progress'&&p.file&&Number.isFinite(p.loaded)&&Number.isFinite(p.total))progressFiles.set(p.file,{loaded:p.loaded,total:p.total});
+            if(p.status==='done'&&p.file&&progressFiles.has(p.file)){const f=progressFiles.get(p.file);f.loaded=f.total;}
+            const loaded=[...progressFiles.values()].reduce((a,f)=>a+f.loaded,0);
+            if(loaded>0){aiProgress.value=Math.min(99,loaded/390000000*100);aiStatus.textContent=`AIモデルを読み込み中… ${Math.round(loaded/1000000)} MB / 約390 MB（初回のみ）`;}
+            return;
+          }
+          if(m.type==='ready'){aiReady=true;aiProgress.removeAttribute('value');aiStatus.textContent='AIの読み込みが完了しました。';return;}
+          if(m.id!==requestId)return;
+          if(m.type==='running'){aiProgress.removeAttribute('value');aiStatus.textContent='AIが数式全体を認識中… 長い式は時間がかかる場合があります。';}
+          if(m.type==='result'){
+            let latex=m.latex.trim().replace(/^\$\$([\s\S]+)\$\$$/,'$1').replace(/^\$([^$]+)\$$/,'$1').replace(/^\\\(([\s\S]+)\\\)$/,'$1').replace(/^\\\[([\s\S]+)\\\]$/,'$1').trim();
+            if(!latex||latex.length>formula.maxLength){disposeAI('AIの結果が空、または長すぎます。式を短くして再試行してください。');return;}
+            result.value=latex;candidateBox.replaceChildren();learning.hidden=true;detected.length=0;status.textContent='AI認識結果です。TeXを確認して、必要に応じて修正してください。';aiStatus.textContent='✦ AI認識完了';setAiBusy(false);
+          }
+          if(m.type==='error'){console.warn('Math OCR:',m.message);disposeAI('AI認識に失敗しました。ネット接続・空き容量を確認して再試行するか、軽量認識を使ってください。');}
+        };
+        w.onerror=e=>{if(aiWorker===w){console.warn('Math OCR worker:',e.message);disposeAI('AIを起動できませんでした。最新版のChrome・Edgeで再試行するか、軽量認識を使ってください。');}};
+        return w;
+      }
+      function aiImage(){
+        // Render only actual pen strokes (no grid), crop and center in 3:2.
+        const b=bounds(strokes),w=Math.max(12,b.r-b.l),h=Math.max(12,b.b-b.t),width=576,height=384;
+        const c=document.createElement('canvas');c.width=width;c.height=height;const g=c.getContext('2d',{willReadFrequently:true});
+        g.fillStyle='#fff';g.fillRect(0,0,width,height);g.strokeStyle=g.fillStyle='#000';g.lineCap=g.lineJoin='round';
+        const scale=Math.min((width-60)/w,(height-60)/h),x=(width-w*scale)/2,y=(height-h*scale)/2;
+        g.lineWidth=Math.max(3,Math.min(11,6*scale));
+        for(const s of strokes){g.beginPath();s.forEach((p,i)=>{const px=x+(p.x-b.l)*scale,py=y+(p.y-b.t)*scale;i?g.lineTo(px,py):g.moveTo(px,py);});g.stroke();if(s.length===1){g.beginPath();g.arc(x+(s[0].x-b.l)*scale,y+(s[0].y-b.t)*scale,g.lineWidth/2,0,Math.PI*2);g.fill();}}
+        const rgba=g.getImageData(0,0,width,height).data,pixels=new Uint8ClampedArray(width*height*3);for(let i=0,j=0;i<rgba.length;i+=4,j+=3){pixels[j]=rgba[i];pixels[j+1]=rgba[i+1];pixels[j+2]=rgba[i+2];}return {pixels:pixels.buffer,width,height};
+      }
+      aiButton.onclick=()=>{if(aiBusy||pointer!==null)return;if(!strokes.length){status.textContent='まず数式を書いてください。';return;}try{setAiBusy(true);aiProgress.hidden=false;aiProgress.removeAttribute('value');aiStatus.textContent=aiReady?'AIが数式を認識中…':'AIを準備中… 初回はモデルのダウンロードが必要です。';const w=createAI(),image=aiImage(),id=++requestId;w.postMessage({type:'recognize',id,...image},[image.pixels]);}catch(e){console.warn('Math OCR:',e);disposeAI('AIの起動に失敗しました。軽量認識を利用できます。');}};
+      aiCancel.onclick=()=>disposeAI('AI認識を中止しました。再実行できます。');
+      document.addEventListener('handwriting-mode',e=>{if(!e.detail&&aiWorker)disposeAI();});
       const draw = () => {
         ctx.clearRect(0,0,canvas.width,canvas.height);
         ctx.fillStyle = '#fff'; ctx.fillRect(0,0,canvas.width,canvas.height);
@@ -1378,37 +1463,53 @@
         for(const s of strokes){ctx.beginPath();ctx.moveTo(s[0].x,s[0].y);for(const p of s)ctx.lineTo(p.x,p.y);ctx.stroke();if(s.length===1){ctx.beginPath();ctx.arc(s[0].x,s[0].y,3,0,Math.PI*2);ctx.fill();}}
       };
       const point = e => {const b=canvas.getBoundingClientRect();return {x:(e.clientX-b.left)*canvas.width/b.width,y:(e.clientY-b.top)*canvas.height/b.height};};
-      canvas.addEventListener('pointerdown',e=>{if(pointer!==null)return;e.preventDefault();pointer=e.pointerId;canvas.setPointerCapture(pointer);active=[point(e)];strokes.push(active);draw();});
+      canvas.addEventListener('pointerdown',e=>{if(pointer!==null||aiBusy)return;e.preventDefault();resetResult();pointer=e.pointerId;canvas.setPointerCapture(pointer);active=[point(e)];strokes.push(active);draw();});
       canvas.addEventListener('pointermove',e=>{if(e.pointerId!==pointer||!active)return;e.preventDefault();active.push(point(e));draw();});
       const finish=e=>{if(e.pointerId!==pointer)return;active=null;pointer=null;draw();};
       canvas.addEventListener('pointerup',finish);canvas.addEventListener('pointercancel',finish);canvas.addEventListener('lostpointercapture',finish);
-      const resetResult=()=>{candidateBox.replaceChildren();result.value='';status.textContent='描いた数式を認識できます。';};
+      const learning=document.getElementById('ink-learning');
+      const resetResult=()=>{candidateBox.replaceChildren();result.value='';learning.hidden=true;status.textContent='描いた数式を認識できます。';};
       document.getElementById('ink-undo').onclick=()=>{if(pointer===null){strokes.pop();draw();resetResult();}};
       document.getElementById('ink-clear').onclick=()=>{if(pointer===null){strokes=[];draw();resetResult();}};
-      const bounds = ss => {const p=ss.flat();return {l:Math.min(...p.map(v=>v.x)),r:Math.max(...p.map(v=>v.x)),t:Math.min(...p.map(v=>v.y)),b:Math.max(...p.map(v=>v.y))};};
+      const bounds = ss => {let l=Infinity,r=-Infinity,t=Infinity,b=-Infinity;for(const s of ss)for(const p of s){l=Math.min(l,p.x);r=Math.max(r,p.x);t=Math.min(t,p.y);b=Math.max(b,p.y);}return {l,r,t,b};};
       const scratch=document.createElement('canvas');scratch.width=scratch.height=40;const sc=scratch.getContext('2d',{willReadFrequently:true});
       const fontCanvas=document.createElement('canvas');fontCanvas.width=fontCanvas.height=128;const fc=fontCanvas.getContext('2d',{willReadFrequently:true});
       const features = () => {const pixels=sc.getImageData(0,0,40,40).data,a=[];for(let y=0;y<40;y+=2)for(let x=0;x<40;x+=2){let n=0;for(let j=0;j<2;j++)for(let i=0;i<2;i++)n+=pixels[((y+j)*40+x+i)*4+3]/255;a.push(n/4);}return a;};
       const norm = (w,h) => {const k=30/Math.max(w,h,1);return {k,x:(40-w*k)/2,y:(40-h*k)/2};};
       function strokeFeature(ss){const b=bounds(ss),w=b.r-b.l,h=b.b-b.t,{k,x,y}=norm(w,h);sc.clearRect(0,0,40,40);sc.lineWidth=2.5;sc.lineCap=sc.lineJoin='round';sc.strokeStyle=sc.fillStyle='#000';for(const s of ss){sc.beginPath();s.forEach((p,i)=>{const px=x+(p.x-b.l)*k,py=y+(p.y-b.t)*k;i?sc.lineTo(px,py):sc.moveTo(px,py);});sc.stroke();if(s.length===1){sc.beginPath();sc.arc(x+(s[0].x-b.l)*k,y+(s[0].y-b.t)*k,1.5,0,7);sc.fill();}}return features();}
       function fontFeature(glyph,font){fc.clearRect(0,0,128,128);fc.font=font;fc.textAlign='center';fc.textBaseline='middle';fc.fillText(glyph,64,64);const data=fc.getImageData(0,0,128,128).data;let l=128,t=128,r=0,b=0;for(let y=0;y<128;y++)for(let x=0;x<128;x++)if(data[(y*128+x)*4+3]>60){l=Math.min(l,x);r=Math.max(r,x);t=Math.min(t,y);b=Math.max(b,y);}if(l>r)return null;const w=r-l+1,h=b-t+1,{k,x,y}=norm(w,h);sc.clearRect(0,0,40,40);sc.drawImage(fontCanvas,l,t,w,h,x,y,w*k,h*k);return features();}
-      const labels=[...Array.from('0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+-=<>()[].,!',g=>[g,g]),...symbolPairs('×:times|÷:div|±:pm|≠:ne|≤:leq|≥:geq|∞:infty|∫:int|∑:sum|√:sqrt|α:alpha|β:beta|γ:gamma|δ:delta|θ:theta|λ:lambda|μ:mu|π:pi|ρ:rho|σ:sigma|φ:phi|ω:omega|∂:partial|∇:nabla|→:to').map(([g,n,c])=>[g,c])];
-      function makeModel(){const list=[];for(const [glyph,code] of labels)for(const font of ['72px Arial','italic 72px Georgia','72px Times New Roman','72px cursive']){const f=fontFeature(glyph,font);if(f)list.push({glyph,code:code==='\\sqrt'?'\\sqrt{}':code,f});}
+      const labels=[...Array.from('0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+-=<>()[].,!/|',g=>[g,g]),...symbolPairs('×:times|÷:div|·:cdot|±:pm|≠:ne|≈:approx|≡:equiv|≤:leq|≥:geq|∞:infty|∫:int|∑:sum|∏:prod|√:sqrt|α:alpha|β:beta|γ:gamma|δ:delta|ε:epsilon|ζ:zeta|η:eta|θ:theta|κ:kappa|λ:lambda|μ:mu|ν:nu|ξ:xi|π:pi|ρ:rho|σ:sigma|τ:tau|υ:upsilon|φ:phi|χ:chi|ψ:psi|ω:omega|Γ:Gamma|Δ:Delta|Θ:Theta|Λ:Lambda|Ξ:Xi|Π:Pi|Σ:Sigma|Φ:Phi|Ψ:Psi|Ω:Omega|∂:partial|∇:nabla|→:to|←:leftarrow|⇒:Rightarrow|∈:in|∪:cup|∩:cap|∀:forall|∃:exists|∝:propto|⊥:perp').map(([g,n,c])=>[g,c])];
+      const normalizeCode=code=>code==='\\sqrt'?'\\sqrt{}':code;
+      // Symmetric chamfer distance: unlike pixel overlap, small shifts and
+      // differences in pen thickness do not make two similar glyphs unrelated.
+      function shape(f){const pts=[],dist=new Float32Array(400).fill(50);let mass=0;for(let i=0;i<400;i++){if(f[i]>.19){pts.push(i);dist[i]=0;}mass+=f[i];}for(let y=0;y<20;y++)for(let x=0;x<20;x++){const i=y*20+x;let d=dist[i];if(x)d=Math.min(d,dist[i-1]+1);if(y)d=Math.min(d,dist[i-20]+1);if(x&&y)d=Math.min(d,dist[i-21]+1.414);if(x<19&&y)d=Math.min(d,dist[i-19]+1.414);dist[i]=d;}for(let y=19;y>=0;y--)for(let x=19;x>=0;x--){const i=y*20+x;let d=dist[i];if(x<19)d=Math.min(d,dist[i+1]+1);if(y<19)d=Math.min(d,dist[i+20]+1);if(x<19&&y<19)d=Math.min(d,dist[i+21]+1.414);if(x&&y<19)d=Math.min(d,dist[i+19]+1.414);dist[i]=d;}return {pts,dist,mass};}
+      function shapeDistance(a,b){let ab=0,ba=0;for(const i of a.pts)ab+=Math.min(8,b.dist[i])**2;for(const i of b.pts)ba+=Math.min(8,a.dist[i])**2;return (ab/Math.max(1,a.pts.length)+ba/Math.max(1,b.pts.length))*.5+Math.abs(Math.log((a.mass+1)/(b.mass+1)))*.16;}
+      let learned=[];try{const data=JSON.parse(localStorage.getItem('tex-studio-handwriting-v2')||'[]');if(Array.isArray(data))learned=data.filter(s=>s&&typeof s.code==='string'&&typeof s.glyph==='string'&&Array.isArray(s.f)&&s.f.length===400&&s.f.every(Number.isFinite)).slice(-120);}catch{}
+      function makeModel(){const list=[];for(const [glyph,code] of labels)for(const font of ['72px Arial','italic 72px Georgia','72px Times New Roman','italic 72px Times New Roman','72px cursive']){const f=fontFeature(glyph,font);if(f)list.push({glyph,code:normalizeCode(code),f});}
         const paths={
           '0':'5,0 1,3 0,9 2,15 6,17 10,14 12,8 10,2 5,0','1':'0,4 5,0 5,17','2':'0,4 2,0 7,0 10,4 8,8 0,17 11,17','3':'0,1 8,0 10,3 6,8 10,10 10,14 7,17 0,16','4':'8,0 0,11 12,11;8,0 8,17','5':'10,0 1,0 0,8 7,7 10,10 9,15 5,17 0,15','6':'9,0 4,2 1,7 0,13 3,17 8,17 11,13 8,9 2,9','7':'0,0 11,0 3,17','8':'5,0 1,2 1,5 10,12 10,15 6,17 2,16 0,12 9,4 8,1 5,0','9':'9,9 4,10 0,7 1,2 5,0 10,2 11,8 9,14 5,17','x':'0,0 11,12;11,0 0,12','+':'0,6 12,6;6,0 6,12','=':'0,3 12,3;0,9 12,9','-':'0,0 12,0','(':'7,0 3,4 1,9 3,14 7,18',')':'1,0 5,4 7,9 5,14 1,18','<':'12,0 0,7 12,14','>':'0,0 12,7 0,14','√':'0,8 3,10 6,16 10,0 20,0','a':'10,3 6,1 2,3 0,8 3,12 7,11 10,6;10,0 10,12','b':'0,0 0,17 0,7 5,5 10,8 10,13 6,17 0,15','c':'10,2 6,0 2,2 0,6 1,10 5,12 10,10','y':'0,0 4,8 8,8;11,0 8,10 3,17','z':'0,0 11,0 0,12 11,12','f':'10,0 6,0 3,4 3,17;0,7 9,7'};
-        for(const [glyph,path] of Object.entries(paths)){const ss=path.split(';').map(s=>s.split(' ').map(p=>{const [x,y]=p.split(',').map(Number);return{x,y};}));list.push({glyph,code:glyph==='√'?'\\sqrt{}':glyph,f:strokeFeature(ss)});}return list;}
+        const alternativePaths=[['1','4,0 4,17'],['2','0,4 2,1 6,0 10,2 10,6 6,11 0,17 11,17'],['4','0,0 0,10 12,10;8,1 8,17'],['7','0,0 12,0 4,17;1,9 10,9'],['8','6,0 2,1 0,5 2,8 8,10 11,14 8,17 3,17 0,14 2,10 8,6 10,3 6,0'],['x','1,1 4,5 8,10 11,12;10,0 6,5 2,11 0,13'],['X','0,0 12,18;12,0 0,18'],['a','9,3 4,0 1,3 0,9 4,12 9,9 9,0 11,12'],['d','9,8 5,5 1,7 0,13 4,16 9,12 9,0 10,16'],['e','0,6 10,6 9,2 5,0 1,3 0,8 3,12 8,12 11,10'],['g','10,3 5,0 1,3 0,8 4,12 10,8 10,0 10,15 7,19 1,18'],['h','1,0 1,17;1,8 5,5 9,6 10,17'],['i','3,5 3,16;3,0'],['j','5,5 5,15 3,19 0,18;5,0'],['k','1,0 1,17;10,5 1,11 11,17'],['l','4,0 4,17'],['m','0,12 0,0 0,4 4,0 7,2 7,12 7,4 11,0 14,3 14,12'],['n','0,12 0,0 0,4 4,0 8,1 10,5 10,12'],['o','5,0 1,2 0,6 1,10 5,12 9,10 11,6 9,2 5,0'],['p','1,19 1,0 1,3 5,0 10,2 11,7 8,11 3,11 1,9'],['q','10,3 6,0 2,1 0,6 1,10 5,12 10,9 10,0 10,19'],['r','1,12 1,0 1,3 5,0 9,0'],['s','10,1 6,0 2,2 1,4 4,6 9,8 10,10 8,12 2,12 0,10'],['t','5,0 5,14 7,17 11,15;0,5 10,5'],['u','0,0 0,9 3,12 8,11 10,8 10,0 10,12'],['v','0,0 5,12 11,0'],['w','0,0 4,12 8,3 12,12 16,0'],['y','0,0 5,11 10,0;10,0 5,12 2,18'],['π','0,3 2,0 14,0;4,1 3,12;11,1 10,10 14,12'],['θ','5,0 1,3 0,9 2,15 6,17 10,14 12,8 10,3 5,0;1,8 11,8'],['α','9,3 5,1 1,3 0,8 3,12 6,10 10,0 10,8 13,12'],['β','2,20 2,4 5,0 8,1 10,4 7,7 5,8 9,9 11,13 9,16 3,16'],['λ','1,0 4,0 12,16;8,8 1,16'],['μ','0,19 2,0 2,9 4,12 8,10 10,0 10,9 13,12'],['φ','5,4 1,6 0,11 5,14 10,12 12,8 9,4 5,4;7,0 5,19'],['∞','7,6 2,1 0,3 0,9 4,11 11,3 15,1 18,4 18,8 14,11 7,6'],['∫','9,0 6,0 4,4 3,14 2,18 0,19'],['∂','3,0 8,2 11,7 10,13 6,17 2,16 0,12 3,8 8,8 10,10'],['∑','12,0 0,0 7,8 0,16 12,16'],['×','0,0 12,12;12,0 0,12'],['≠','0,5 12,5;0,11 12,11;3,16 9,0'],['±','0,5 12,5;6,0 6,10;0,15 12,15'],['÷','0,7 12,7;6,0;6,14'],['→','0,6 14,6;9,1 14,6 9,11']];
+        const lookup=new Map(labels.map(([glyph,code])=>[glyph,normalizeCode(code)]));for(const [glyph,path] of [...Object.entries(paths),...alternativePaths]){const ss=path.split(';').map(s=>s.split(' ').map(p=>{const [x,y]=p.split(',').map(Number);return{x,y};}));for(const [sx,sy,slant] of [[1,1,0],[.8,1,.1],[1.2,1,-.12]]){const transformed=ss.map(s=>s.map(p=>({x:p.x*sx+p.y*slant,y:p.y*sy})));list.push({glyph,code:lookup.get(glyph)||glyph,f:strokeFeature(transformed),strokes:ss.length,hand:true});}}
+        return [...list,...learned.map(m=>({...m,personal:true}))].map(m=>({...m,shape:shape(m.f)}));}
       // Add actual pen-like paths for common operators, which are often drawn
       // with different proportions than printed fonts.
-      function rank(ss){const b=bounds(ss),w=b.r-b.l,h=b.b-b.t;const f=strokeFeature(ss);if(!model)model=makeModel();const scores=new Map();for(const m of model){let overlap=0,total=0;for(let i=0;i<f.length;i++){overlap+=Math.min(f[i],m.f[i]);total+=Math.max(f[i],m.f[i]);}const score=1-overlap/Math.max(total,1);if(!scores.has(m.code)||scores.get(m.code).score>score)scores.set(m.code,{...m,score});}const ranked=[...scores.values()].sort((a,b)=>a.score-b.score);const add=(glyph,code)=>{const idx=ranked.findIndex(v=>v.code===code);if(idx>=0)ranked.splice(idx,1);ranked.unshift({glyph,code,score:0});};if(w>3*h&&w>10){add('-','-');if(ss.length===2)add('=','=');}else if(h>5*w&&h>12)add('1','1');else if(w<9&&h<9)add('.','.');return ranked.slice(0,5);}
-      function segment(ss){const sorted=ss.map(s=>({s,b:bounds([s])})).sort((a,b)=>a.b.l-b.b.l);const groups=[];for(const item of sorted){const last=groups.at(-1);if(last&&item.b.l<=last.b.r+3){last.ss.push(item.s);last.b=bounds(last.ss);}else groups.push({ss:[item.s],b:item.b});}return groups;}
+      function rank(ss){const b=bounds(ss),w=b.r-b.l,h=b.b-b.t,f=strokeFeature(ss),q=shape(f);if(!model)model=makeModel();const scores=new Map();for(const m of model){let score=shapeDistance(q,m.shape);if(m.strokes)score+=Math.min(3,Math.abs(ss.length-m.strokes))*.13;if(m.hand)score-=.12;if(m.personal)score=score*.65-.25;if(/[A-Z]/.test(m.code)&&['X','O','S','C','V','W','Z'].includes(m.code))score+=.08;if(!scores.has(m.code)||scores.get(m.code).score>score)scores.set(m.code,{glyph:m.glyph,code:m.code,score});}const ranked=[...scores.values()].sort((a,b)=>a.score-b.score);const add=(glyph,code)=>{const idx=ranked.findIndex(v=>v.code===code);if(idx>=0)ranked.splice(idx,1);ranked.unshift({glyph,code,score:0});};const parts=ss.map(s=>bounds([s]));const horizontal=p=>p.r-p.l>Math.max(8,3*(p.b-p.t));if(ss.length===2&&parts.every(horizontal)&&Math.abs((parts[0].r-parts[0].l)-(parts[1].r-parts[1].l))<w*.5)add('=','=');else if(ss.length===1&&w>3*h&&w>10)add('-','-');else if(ss.length===1&&h>6*w&&h>12)add('1','1');else if(w<9&&h<9)add('.','.');return ranked.slice(0,8);}
+      function segment(ss){const sorted=ss.map(s=>({s,b:bounds([s])})).sort((a,b)=>a.b.l-b.b.l);const groups=[];for(const item of sorted){const last=groups.at(-1);if(last){const a=last.b,b=item.b,overlap=Math.min(a.r,b.r)-Math.max(a.l,b.l),vertical=Math.min(a.b,b.b)-Math.max(a.t,b.t),minWidth=Math.min(a.r-a.l,b.r-b.l);const nearCenter=Math.abs((a.l+a.r-b.l-b.r)/2)<Math.max(5,Math.max(a.r-a.l,b.r-b.l)*.35);const merge=overlap>=Math.max(0,minWidth*.12)||(overlap>=-2&&vertical>=0&&nearCenter)||(nearCenter&&overlap>=-3);if(merge){last.ss.push(item.s);last.b=bounds(last.ss);continue;}}groups.push({ss:[item.s],b:item.b});}return groups;}
       const detected=[];
-      function parse(ss,depth=0){if(!ss.length)return ()=>'';const box=bounds(ss);
-        // A long horizontal stroke with ink above and below is a fraction bar.
-        if(depth<4){for(const bar of ss){const b=bounds([bar]);const width=b.r-b.l;if(width<35||b.b-b.t>Math.max(8,width*.12)||width<(box.r-box.l)*.7)continue;const rest=ss.filter(s=>s!==bar),above=rest.filter(s=>bounds([s]).b<b.t+3),below=rest.filter(s=>bounds([s]).t>b.b-3);if(above.length&&below.length&&above.length+below.length===rest.length){const a=parse(above,depth+1),d=parse(below,depth+1);return ()=>'\\frac{'+a()+'}{'+d()+'}';}}}
-        const groups=segment(ss);const heights=groups.map(g=>g.b.b-g.b.t).filter(h=>h>12).sort((a,b)=>a-b);const typical=heights.length?heights[Math.floor(heights.length*.7)]:30;let baseline=Math.max(...groups.map(g=>g.b.b));const items=groups.map(g=>{const choices=rank(g.ss),entry={choices,value:choices[0].code};detected.push(entry);return {entry,super:g.b.b<baseline-typical*.35&&g.b.b-g.b.t<typical*.85};});
-        return ()=>{let out='',superOpen=false;for(const [i,item] of items.entries()){const sup=i>0&&item.super;if(sup&&!superOpen){out+='^{';superOpen=true;}if(!sup&&superOpen){out+='}';superOpen=false;}out+=symbolTeX(item.entry.value);}return out+(superOpen?'}':'');};
+      function fraction(ss){const box=bounds(ss);for(const bar of ss){const b=bounds([bar]),width=b.r-b.l;if(width<22||b.b-b.t>Math.max(6,width*.13)||width<(box.r-box.l)*.65)continue;const rest=ss.filter(s=>s!==bar),above=rest.filter(s=>{const p=bounds([s]);return p.b<b.t+3&&p.l>=b.l-width*.2&&p.r<=b.r+width*.2;}),below=rest.filter(s=>{const p=bounds([s]);return p.t>b.b-3&&p.l>=b.l-width*.2&&p.r<=b.r+width*.2;});if(above.length&&below.length&&above.length+below.length===rest.length)return {above,below};}return null;}
+      function root(ss){if(ss.length<2)return null;for(const bar of ss){const b=bounds([bar]),w=b.r-b.l,h=b.b-b.t;if(w<25||h<12)continue;const tail=bar.slice(Math.floor(bar.length*.7));if(tail.length<2)continue;const t=bounds([tail]);if(t.r-t.l<w*.2||t.b-t.t>h*.22||t.t>b.t+h*.3)continue;const content=ss.filter(s=>s!==bar);if(content.every(s=>{const p=bounds([s]);return p.l>b.l+w*.23&&p.r<=b.r+w*.1&&p.t>=b.t-4&&p.b<=b.b+h*.35;}))return content;}return null;}
+      function parse(ss,depth=0){if(!ss.length)return ()=>'';
+        if(depth<5){const f=fraction(ss);if(f){const a=parse(f.above,depth+1),d=parse(f.below,depth+1);return ()=>'\\frac{'+a()+'}{'+d()+'}';}const r=root(ss);if(r){const a=parse(r,depth+1);return ()=>'\\sqrt{'+a()+'}';}}
+        const groups=segment(ss),heights=groups.map(g=>g.b.b-g.b.t).filter(h=>h>12).sort((a,b)=>a-b),typical=heights.length?heights[Math.floor(heights.length*.65)]:30;
+        const main=groups.filter(g=>g.b.b-g.b.t>=typical*.75),baseEnds=(main.length?main:groups).map(g=>g.b.b).sort((a,b)=>a-b),baseline=baseEnds[Math.floor(baseEnds.length*.5)];
+        const items=groups.map(g=>{const center=(g.b.t+g.b.b)/2,height=g.b.b-g.b.t;let script='';if(height<typical*.83&&g.b.b<baseline-typical*.35&&center<baseline-typical*.6)script='^';else if(height<typical*.83&&g.b.t>baseline-typical*.27&&g.b.b>baseline+typical*.15)script='_';
+          if(depth<5&&g.ss.length<ss.length&&(fraction(g.ss)||root(g.ss)))return {serialize:parse(g.ss,depth+1),script:''};
+          const choices=rank(g.ss),entry={choices,value:choices[0].code,original:choices[0].code,f:strokeFeature(g.ss),strokes:g.ss.length};detected.push(entry);return {serialize:()=>symbolTeX(entry.value),script};});
+        return ()=>{let out='',open='';for(const [i,item] of items.entries()){const script=i>0?item.script:'';if(script!==open){if(open)out+='}';if(script)out+=script+'{';open=script;}out+=item.serialize();}return out+(open?'}':'');};
       }
-      document.getElementById('ink-recognize').onclick=()=>{if(!strokes.length){status.textContent='まず数式を書いてください。';return;}if(pointer!==null)return;detected.length=0;candidateBox.replaceChildren();const serialize=parse(strokes);result.value=serialize();for(const [i,entry] of detected.entries()){const select=document.createElement('select');select.className='guide-button';select.setAttribute('aria-label',`${i+1}番目の記号候補`);for(const opt of entry.choices){const o=document.createElement('option');o.value=opt.code;o.textContent=opt.glyph;select.append(o);}select.onchange=()=>{entry.value=select.value;result.value=serialize();};candidateBox.append(select);}status.textContent='認識候補を確認し、必要なら選択欄やTeXを修正してください。';};
+      document.getElementById('ink-recognize').onclick=()=>{if(!strokes.length){status.textContent='まず数式を書いてください。';return;}if(pointer!==null)return;detected.length=0;candidateBox.replaceChildren();const serialize=parse(strokes);result.value=serialize();for(const [i,entry] of detected.entries()){const select=document.createElement('select');select.className='guide-button';select.setAttribute('aria-label',`${i+1}番目の記号候補`);const addOption=(parent,glyph,code)=>{const o=document.createElement('option');o.value=code;o.textContent=glyph;parent.append(o);};for(const opt of entry.choices)addOption(select,opt.glyph,opt.code);const more=document.createElement('optgroup');more.label='その他の記号';for(const [glyph,raw] of labels){const code=normalizeCode(raw);if(!entry.choices.some(c=>c.code===code))addOption(more,glyph,code);}select.append(more);select.onchange=()=>{entry.value=select.value;result.value=serialize();};candidateBox.append(select);}learning.hidden=false;status.textContent='候補を確認してください。誤認識した記号を選び直して「修正した字形を学習」を押せます。';};
+      document.getElementById('ink-learn').onclick=()=>{const corrected=detected.filter(e=>e.value!==e.original);if(!corrected.length){status.textContent='学習するには、誤認識した文字を候補から選び直してください。';return;}for(const entry of corrected){const glyph=labels.find(([,c])=>normalizeCode(c)===entry.value)?.[0]||entry.value;learned.push({glyph,code:entry.value,f:entry.f,strokes:entry.strokes});entry.original=entry.value;}learned=learned.slice(-120);model=null;let persisted=true;try{localStorage.setItem('tex-studio-handwriting-v2',JSON.stringify(learned));}catch{persisted=false;}status.textContent=`${corrected.length}文字の字形を学習しました。${persisted?'次回も利用されます。':'現在のページ内で利用されます。'}`;};
+      document.getElementById('ink-forget').onclick=()=>{learned=[];model=null;try{localStorage.removeItem('tex-studio-handwriting-v2');}catch{}status.textContent='学習済みの字形をリセットしました。';};
       document.getElementById('ink-insert').onclick=()=>{if(result.value.trim()&&insertTeX(result.value,insertionRange()))setInputMode(false);};
       document.getElementById('ink-replace').onclick=()=>{if(result.value.trim()&&insertTeX(result.value,{start:0,end:formula.value.length}))setInputMode(false);};
       draw();
