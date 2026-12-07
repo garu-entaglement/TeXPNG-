@@ -794,7 +794,7 @@
             <p class="ink-hint">マウス・指・ペンで数式を描いてください。</p>
             <canvas id="ink-canvas" width="900" height="340" aria-label="手書き入力欄"></canvas>
             <div class="ink-actions"><button type="button" class="guide-button" id="ink-undo">一画戻す</button><button type="button" class="guide-button" id="ink-clear">消去</button><button type="button" class="guide-button ink-ai-button" id="ink-ai">✦ AI認識</button><button type="button" class="guide-button" id="ink-recognize">軽量認識</button><button type="button" class="guide-button" id="ink-ai-cancel" hidden>中止</button></div>
-            <p class="ink-hint" id="ink-ai-status" role="status">AIは初回のみモデル約390MBをダウンロード。Wi-Fi推奨。数式画像は端末内で処理します。</p>
+            <p class="ink-hint" id="ink-ai-status" role="status">CoMER AI（初回モデル約7.5MB＋実行環境）。手書き専用・端末内で認識します。</p>
             <progress class="ink-ai-progress" id="ink-ai-progress" aria-label="AIモデルの読み込み状況" max="100" hidden></progress>
             <details id="ink-ai-error-details" hidden><summary class="ink-hint">エラーの詳細</summary><p class="ink-ai-error" id="ink-ai-error"></p></details>
             <p class="ink-hint" id="ink-status" role="status">軽量認識はネット接続不要です。</p>
@@ -1389,56 +1389,40 @@
       let strokes = [], active = null, pointer = null, model = null;
       const aiButton=document.getElementById('ink-ai'), aiCancel=document.getElementById('ink-ai-cancel'), aiStatus=document.getElementById('ink-ai-status'), aiProgress=document.getElementById('ink-ai-progress');
       const aiErrorDetails=document.getElementById('ink-ai-error-details'),aiError=document.getElementById('ink-ai-error');
-      const aiInitial='AIは初回のみモデル約390MBをダウンロード。Wi-Fi推奨。数式画像は端末内で処理します。';
+      const aiInitial='CoMER AI（初回モデル約7.5MB＋実行環境）。手書き専用・端末内で認識します。';
+      const aiModuleURLs=['https://esm.sh/ink-on@0.1.0/core?deps=onnxruntime-web@1.24.2','https://cdn.jsdelivr.net/npm/ink-on@0.1.0/dist-lib/core.js/+esm'];
+      let aiCore=null,aiCoreURL=null;
+      async function loadAiCore(){if(aiCore)return aiCore;let failure;for(const url of aiModuleURLs){try{const mod=await import(url);if(typeof mod.preprocessStrokes!=='function'||typeof mod.InferenceEngine!=='function')throw new Error('認識ライブラリが対応していません');aiCore=mod;aiCoreURL=url;return mod;}catch(e){failure=e;}}throw failure||new Error('認識ライブラリを読み込めませんでした');}
       let aiWorker=null,aiBusy=false,aiReady=false,requestId=0,workerUrl=null;
       function aiWorkerMain(){
-        let recognizer=null,RawImage=null,loading=null;
-        // This repository contains a decoder without a KV cache, not a merged
-        // decoder. Older Transformers.js loaders can still request the merged
-        // file by convention. Resolve only this model's known filename alias.
-        const nativeFetch=self.fetch.bind(self);
-        self.fetch=(input,init)=>{
-          const url=typeof input==='string'?input:input instanceof URL?input.href:input?.url;
-          const prefix='https://huggingface.co/onnx-community/latex_finetuned-ONNX/resolve/';
-          if(typeof url==='string'&&url.startsWith(prefix)&&/\/onnx\/decoder_model_merged(?:_quantized|_int8|_uint8|_q4|_fp16|_q4f16|_bnb4)?\.onnx(?:\?|$)/.test(url)){
-            const actual=url.replace('/onnx/decoder_model_merged','/onnx/decoder_model');
-            return nativeFetch(input instanceof Request?new Request(actual,input):actual,init);
-          }
-          return nativeFetch(input,init);
-        };
-        async function load(){
-          if(recognizer)return recognizer;
+        let engine=null,vocab=null,loading=null;
+        async function load(moduleURL){
+          if(engine)return engine;
           if(!loading)loading=(async()=>{
-            const lib=await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1');
-            RawImage=lib.RawImage;
-            lib.env.allowLocalModels=false;
-            lib.env.useBrowserCache=true;
-            // GitHub Pages does not require cross-origin isolation. A single
-            // WASM thread runs inside this worker, leaving the UI responsive.
-            if(lib.env.backends.onnx?.wasm){lib.env.backends.onnx.wasm.numThreads=1;lib.env.backends.onnx.wasm.proxy=false;}
-            recognizer=await lib.pipeline('image-to-text','onnx-community/latex_finetuned-ONNX',{
-              device:'wasm',dtype:'q8',progress_callback:p=>self.postMessage({type:'progress',progress:p})
-            });
-            self.postMessage({type:'ready'});return recognizer;
+            if(moduleURL.startsWith('https://esm.sh/')){const ort=await import('https://esm.sh/onnxruntime-web@1.24.2');if(ort.env?.wasm){ort.env.wasm.numThreads=1;ort.env.wasm.proxy=false;ort.env.wasm.wasmPaths='https://cdn.jsdelivr.net/npm/onnxruntime-web@1.24.2/dist/';}}
+            const lib=await import(moduleURL);
+            // ink-on 0.1.0 (Apache-2.0), CoMER handwriting model. Public
+            // model files are fetched from the release's tagged repository.
+            const bases=['https://cdn.jsdelivr.net/gh/kimseungdae/ink-on@v0.1.0/public/models/comer/','https://raw.githubusercontent.com/kimseungdae/ink-on/v0.1.0/public/models/comer/','https://github.com/kimseungdae/ink-on/releases/download/v0.1.0/','https://cdn.jsdelivr.net/gh/kimseungdae/ink-on@main/public/models/comer/'];
+            let lastError;
+            for(const base of bases){let next=null;try{
+              self.postMessage({type:'stage',message:'CoMERモデルの語彙を読み込み中…'});
+              const dictionary=await lib.loadVocab(base+'vocab.json');
+              next=new lib.InferenceEngine({encoderUrl:base+'encoder_int8.onnx',decoderUrl:base+'decoder_int8.onnx',beamWidth:3,maxDecodeSteps:96,executionProvider:'wasm'});
+              self.postMessage({type:'stage',message:'CoMERモデル（約7.5MB）を読み込み中…'});
+              await next.init();engine=next;vocab=dictionary;self.postMessage({type:'ready'});return engine;
+            }catch(e){lastError=e;try{next?.dispose();}catch{}}}
+            throw lastError||new Error('CoMERモデルを取得できませんでした');
           })().catch(error=>{loading=null;throw error;});
           return loading;
         }
         self.onmessage=async({data:msg})=>{
           if(msg.type!=='recognize')return;
           try{
-            const pipe=await load();self.postMessage({type:'running',id:msg.id});
-            const image=new RawImage(new Uint8ClampedArray(msg.pixels),msg.width,msg.height,3);
-            const extract=output=>{if(typeof output==='string')return output.trim();if(Array.isArray(output))return output.map(extract).find(Boolean)||'';return typeof output?.generated_text==='string'?output.generated_text.trim():'';};
-            // The model config and generation_config disagree on the start
-            // token (0 versus 2). Try both explicitly, preventing immediate
-            // EOS on the first generated step.
-            let latex='';
-            for(const startToken of [0,2]){
-              const output=await pipe(image,{decoder_start_token_id:startToken,bos_token_id:0,eos_token_id:2,pad_token_id:1,min_new_tokens:1,max_new_tokens:128,do_sample:false,num_beams:1,use_cache:false});
-              latex=extract(output);if(latex)break;
-              self.postMessage({type:'retry',id:msg.id});
-            }
-            if(!latex)throw new Error('モデルの出力が空です（開始トークン0・2の両方を試行）');
+            const recognizer=await load(msg.moduleURL);self.postMessage({type:'running',id:msg.id});
+            const output=await recognizer.recognize(msg.input,vocab,'auto');
+            const latex=typeof output?.latex==='string'?output.latex.trim():'';
+            if(!latex)throw new Error('CoMERが空の結果を返しました。文字を大きく書いて再試行してください。');
             self.postMessage({type:'result',id:msg.id,latex});
           }catch(error){self.postMessage({type:'error',id:msg.id,message:String(error?.message||error)});}
         };
@@ -1452,12 +1436,13 @@
         const progressFiles=new Map();
         w.onmessage=({data:m})=>{
           if(aiWorker!==w||!aiBusy)return;
+          if(m.type==='stage'){aiStatus.textContent=m.message;return;}
           if(m.type==='progress'){
             const p=m.progress||{};
             if(p.status==='progress'&&p.file&&Number.isFinite(p.loaded)&&Number.isFinite(p.total))progressFiles.set(p.file,{loaded:p.loaded,total:p.total});
             if(p.status==='done'&&p.file&&progressFiles.has(p.file)){const f=progressFiles.get(p.file);f.loaded=f.total;}
             const loaded=[...progressFiles.values()].reduce((a,f)=>a+f.loaded,0);
-            if(loaded>0){aiProgress.value=Math.min(99,loaded/390000000*100);aiStatus.textContent=`AIモデルを読み込み中… ${Math.round(loaded/1000000)} MB / 約390 MB（初回のみ）`;}
+            if(loaded>0){aiProgress.value=Math.min(99,loaded/7500000*100);aiStatus.textContent=`CoMERモデルを読み込み中… ${Math.round(loaded/1000000)} MB`;}
             return;
           }
           if(m.type==='ready'){aiReady=true;aiProgress.removeAttribute('value');aiStatus.textContent='AIの読み込みが完了しました。';return;}
@@ -1484,9 +1469,9 @@
         for(const s of strokes){g.beginPath();s.forEach((p,i)=>{const px=x+(p.x-b.l)*scale,py=y+(p.y-b.t)*scale;i?g.lineTo(px,py):g.moveTo(px,py);});g.stroke();if(s.length===1){g.beginPath();g.arc(x+(s[0].x-b.l)*scale,y+(s[0].y-b.t)*scale,g.lineWidth/2,0,Math.PI*2);g.fill();}}
         const rgba=g.getImageData(0,0,width,height).data,pixels=new Uint8ClampedArray(width*height*3);for(let i=0,j=0;i<rgba.length;i+=4,j+=3){pixels[j]=rgba[i];pixels[j+1]=rgba[i+1];pixels[j+2]=rgba[i+2];}return {pixels:pixels.buffer,width,height};
       }
-      aiButton.onclick=()=>{if(aiBusy||pointer!==null)return;if(!strokes.length){status.textContent='まず数式を書いてください。';return;}try{aiErrorDetails.hidden=true;aiError.textContent='';setAiBusy(true);aiProgress.hidden=false;aiProgress.removeAttribute('value');aiStatus.textContent=aiReady?'AIが数式を認識中…':'AIを準備中… 初回はモデルのダウンロードが必要です。';const w=createAI(),image=aiImage(),id=++requestId;w.postMessage({type:'recognize',id,...image},[image.pixels]);}catch(e){console.warn('Math OCR:',e);disposeAI('AIの起動に失敗しました。軽量認識を利用できます。',String(e?.message||e));}};
+      aiButton.onclick=async()=>{if(aiBusy||pointer!==null)return;if(!strokes.length){status.textContent='まず数式を書いてください。';return;}const id=++requestId;try{aiErrorDetails.hidden=true;aiError.textContent='';setAiBusy(true);aiProgress.hidden=false;aiProgress.removeAttribute('value');aiStatus.textContent=aiReady?'CoMER AIが数式を認識中…':'CoMER AIを準備中… 初回はモデルのダウンロードが必要です。';const lib=await loadAiCore();if(id!==requestId)return;const input=lib.preprocessStrokes(strokes.map(s=>({points:s.map(p=>({x:p.x/2,y:p.y/2})),lineWidth:3})));if(!input)throw new Error('手書き入力が空です');const w=createAI();w.postMessage({type:'recognize',id,input,moduleURL:aiCoreURL});}catch(e){if(id!==requestId)return;console.warn('Math OCR:',e);disposeAI('AIの起動に失敗しました。軽量認識を利用できます。',String(e?.message||e));}};
       aiCancel.onclick=()=>disposeAI('AI認識を中止しました。再実行できます。');
-      document.addEventListener('handwriting-mode',e=>{if(!e.detail&&aiWorker)disposeAI();});
+      document.addEventListener('handwriting-mode',e=>{if(!e.detail&&(aiWorker||aiBusy))disposeAI();});
       const draw = () => {
         ctx.clearRect(0,0,canvas.width,canvas.height);
         ctx.fillStyle = '#fff'; ctx.fillRect(0,0,canvas.width,canvas.height);
