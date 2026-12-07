@@ -257,6 +257,7 @@
     .mode-button[aria-pressed="true"] { background: #fff; color: var(--accent); box-shadow: 0 1px 4px #29233a16; }
     .hand-panel { padding: 10px; }
     #ink-canvas { display: block; width: 100%; height: auto; border: 1px solid #dcd5ed; border-radius: 8px; background: #fff; touch-action: none; cursor: crosshair; }
+    #ink-canvas { aspect-ratio: 900 / 340; }
     .ink-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
     .ink-hint { font-size: 12px; color: var(--muted); margin: 5px 0; }
     #ink-result { width: 100%; min-height: 58px; border: 1px solid #ddd6ee; border-radius: 8px; padding: 8px; }
@@ -514,6 +515,13 @@
       .examples { gap: 5px; }
       .example { padding-inline: 8px; }
       .guide-button, .math-key, .symbol-keys .math-key { min-height: 44px; }
+      .mode-button { min-height: 40px; padding-inline: 10px; }
+      .hand-panel { padding: 7px; }
+      #ink-canvas { aspect-ratio: 3 / 2; }
+      .ink-actions > button { flex: 1 1 calc(50% - 6px); min-width: 0; white-space: normal; }
+      #ink-result { min-height: 80px; font-size: 16px; }
+      #ink-candidates select { min-height: 44px; font-size: 16px; }
+      .category-tab { min-height: 40px; }
       .preview-stage { min-height: 157px; padding: 14px; }
       .settings { margin-top: 13px; padding: 14px; }
       .settings-layout { flex-direction: column; gap: 14px; }
@@ -1420,9 +1428,17 @@
           try{
             const pipe=await load();self.postMessage({type:'running',id:msg.id});
             const image=new RawImage(new Uint8ClampedArray(msg.pixels),msg.width,msg.height,3);
-            const output=await pipe(image,{max_new_tokens:128,do_sample:false,num_beams:1,use_cache:false});
-            const latex=Array.isArray(output)?output[0]?.generated_text:output?.generated_text;
-            if(typeof latex!=='string'||!latex.trim())throw new Error('モデルの結果が空です');
+            const extract=output=>{if(typeof output==='string')return output.trim();if(Array.isArray(output))return output.map(extract).find(Boolean)||'';return typeof output?.generated_text==='string'?output.generated_text.trim():'';};
+            // The model config and generation_config disagree on the start
+            // token (0 versus 2). Try both explicitly, preventing immediate
+            // EOS on the first generated step.
+            let latex='';
+            for(const startToken of [0,2]){
+              const output=await pipe(image,{decoder_start_token_id:startToken,bos_token_id:0,eos_token_id:2,pad_token_id:1,min_new_tokens:1,max_new_tokens:128,do_sample:false,num_beams:1,use_cache:false});
+              latex=extract(output);if(latex)break;
+              self.postMessage({type:'retry',id:msg.id});
+            }
+            if(!latex)throw new Error('モデルの出力が空です（開始トークン0・2の両方を試行）');
             self.postMessage({type:'result',id:msg.id,latex});
           }catch(error){self.postMessage({type:'error',id:msg.id,message:String(error?.message||error)});}
         };
@@ -1447,6 +1463,7 @@
           if(m.type==='ready'){aiReady=true;aiProgress.removeAttribute('value');aiStatus.textContent='AIの読み込みが完了しました。';return;}
           if(m.id!==requestId)return;
           if(m.type==='running'){aiProgress.removeAttribute('value');aiStatus.textContent='AIが数式全体を認識中… 長い式は時間がかかる場合があります。';}
+          if(m.type==='retry'){aiStatus.textContent='空の出力を検出したため、別の認識設定で再試行中…';}
           if(m.type==='result'){
             let latex=m.latex.trim().replace(/^\$\$([\s\S]+)\$\$$/,'$1').replace(/^\$([^$]+)\$$/,'$1').replace(/^\\\(([\s\S]+)\\\)$/,'$1').replace(/^\\\[([\s\S]+)\\\]$/,'$1').trim();
             if(!latex||latex.length>formula.maxLength){disposeAI('AIの結果が空、または長すぎます。式を短くして再試行してください。');return;}
@@ -1480,9 +1497,14 @@
       };
       const point = e => {const b=canvas.getBoundingClientRect();return {x:(e.clientX-b.left)*canvas.width/b.width,y:(e.clientY-b.top)*canvas.height/b.height};};
       canvas.addEventListener('pointerdown',e=>{if(pointer!==null||aiBusy)return;e.preventDefault();resetResult();pointer=e.pointerId;canvas.setPointerCapture(pointer);active=[point(e)];strokes.push(active);draw();});
-      canvas.addEventListener('pointermove',e=>{if(e.pointerId!==pointer||!active)return;e.preventDefault();active.push(point(e));draw();});
+      canvas.addEventListener('pointermove',e=>{if(e.pointerId!==pointer||!active)return;e.preventDefault();const events=e.getCoalescedEvents?.()||[];for(const sample of events.length?events:[e])active.push(point(sample));draw();});
       const finish=e=>{if(e.pointerId!==pointer)return;active=null;pointer=null;draw();};
       canvas.addEventListener('pointerup',finish);canvas.addEventListener('pointercancel',finish);canvas.addEventListener('lostpointercapture',finish);
+      // Match the backing canvas to the responsive drawing area's aspect ratio
+      // so touch strokes are not stretched on narrow screens.
+      function resizeInk(){if(pointer!==null)return;const rect=canvas.getBoundingClientRect();if(rect.width<1||rect.height<1)return;const newHeight=Math.round(canvas.width*rect.height/rect.width);if(Math.abs(newHeight-canvas.height)<5)return;const oldHeight=canvas.height,k=Math.min(1,newHeight/oldHeight);for(const s of strokes)for(const p of s){p.x=(p.x-canvas.width/2)*k+canvas.width/2;p.y=(p.y-oldHeight/2)*k+newHeight/2;}canvas.height=newHeight;draw();}
+      if(typeof ResizeObserver!=='undefined')new ResizeObserver(resizeInk).observe(canvas);
+      document.addEventListener('handwriting-mode',e=>{if(e.detail)requestAnimationFrame(resizeInk);});
       const learning=document.getElementById('ink-learning');
       const resetResult=()=>{candidateBox.replaceChildren();result.value='';learning.hidden=true;status.textContent='描いた数式を認識できます。';};
       document.getElementById('ink-undo').onclick=()=>{if(pointer===null){strokes.pop();draw();resetResult();}};
