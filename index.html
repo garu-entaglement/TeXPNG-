@@ -238,6 +238,17 @@
     .symbol-keys .math-key { min-height: 36px; background: #fff; }
     .symbol-keys .math-key:hover { background: var(--pale); }
     .editor-feedback { margin: 7px 0 0; color: #963348; font-size: 12px; }
+    .key-group { border: 1px solid #e3def3; border-radius: 8px; background: #fff; overflow: hidden; }
+    .key-group summary { cursor: pointer; padding: 10px 12px; color: #493a9c; font-size: 13px; font-weight: 680; }
+    .key-group[open] summary { border-bottom: 1px solid #eeeaf6; }
+    .key-group > div { padding: 8px; }
+    .key-group .symbol-keys { grid-template-columns: repeat(auto-fit, minmax(48px, 1fr)); }
+    .hand-panel { padding: 10px; }
+    #ink-canvas { display: block; width: 100%; height: auto; border: 1px solid #dcd5ed; border-radius: 8px; background: #fff; touch-action: none; cursor: crosshair; }
+    .ink-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+    .ink-hint { font-size: 12px; color: var(--muted); margin: 5px 0; }
+    #ink-result { width: 100%; min-height: 58px; border: 1px solid #ddd6ee; border-radius: 8px; padding: 8px; }
+    #ink-candidates { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
 
     .preview-stage {
       flex: 1;
@@ -741,8 +752,17 @@
           <button type="button" class="guide-button" id="open-guide" aria-haspopup="dialog">書き方ガイド</button>
         </div>
         <div class="formula-tools">
-          <div class="template-keys" id="template-keys" role="group" aria-label="式の形を選ぶ"></div>
-          <div class="symbol-keys" id="symbol-keys" role="group" aria-label="記号を挿入"></div>
+          <details class="key-group"><summary>式の形・テンプレート</summary><div class="template-keys" id="template-keys" role="group" aria-label="式の形を選ぶ"></div></details>
+          <div id="symbol-keys"></div>
+          <details class="key-group"><summary>✎ 手書き数式からTeXへ</summary><div class="hand-panel">
+            <p class="ink-hint">マウス・指・ペンで、記号を少し離して書いてください。簡易認識なので候補を確認して修正できます。</p>
+            <canvas id="ink-canvas" width="900" height="340" aria-label="手書き入力欄"></canvas>
+            <div class="ink-actions"><button type="button" class="guide-button" id="ink-undo">一画戻す</button><button type="button" class="guide-button" id="ink-clear">消去</button><button type="button" class="guide-button" id="ink-recognize">数式を認識</button></div>
+            <p class="ink-hint" id="ink-status" role="status">基本的な文字・数字・記号、分数、上付き文字に対応。</p>
+            <div id="ink-candidates"></div>
+            <textarea id="ink-result" aria-label="認識したTeX" placeholder="認識結果をここで修正できます" spellcheck="false"></textarea>
+            <div class="ink-actions"><button type="button" class="guide-button" id="ink-insert">カーソル位置に挿入</button><button type="button" class="guide-button" id="ink-replace">入力欄を置換</button></div>
+          </div></details>
         </div>
         <div class="editor-area">
           <div class="editor-toolbar">
@@ -913,9 +933,20 @@
       ['≠', '等しくない', '\\ne', 'ノットイコール'],
       ['→', '右矢印', '\\to', 'やじるし 極限']
     ];
+    const symbolPairs = (source) => source.split('|').map(item => { const [glyph, command] = item.split(':'); return [glyph, command, '\\' + command, command]; });
+    const symbolGroups = [
+      ['基本演算・比較', [...quickSymbols.slice(2), ...additionalSymbols.slice(2,7), ...symbolPairs('∓:mp|≈:approx|≃:simeq|≡:equiv|≪:ll|≫:gg|∝:propto|⊕:oplus|⊗:otimes|∗:ast'), ['+','足す','+'], ['−','引く','-'], ['=','等号','=']]],
+      ['ギリシャ文字・小文字', symbolPairs('α:alpha|β:beta|γ:gamma|δ:delta|ε:epsilon|ϵ:varepsilon|ζ:zeta|η:eta|θ:theta|ϑ:vartheta|ι:iota|κ:kappa|λ:lambda|μ:mu|ν:nu|ξ:xi|π:pi|ϖ:varpi|ρ:rho|ϱ:varrho|σ:sigma|ς:varsigma|τ:tau|υ:upsilon|φ:phi|ϕ:varphi|χ:chi|ψ:psi|ω:omega')],
+      ['ギリシャ文字・大文字', [...symbolPairs('Γ:Gamma|Δ:Delta|Θ:Theta|Λ:Lambda|Ξ:Xi|Π:Pi|Σ:Sigma|Υ:Upsilon|Φ:Phi|Ψ:Psi|Ω:Omega'), ...'ABEZHIKMNOPTX'.split('').map(c=>[c,c,c])]],
+      ['黒板太字・文字装飾', [...Array.from('ABCDEFGHIJKLMNOPQRSTUVWXYZ', (c,i)=>[String.fromCodePoint(({2:0x2102,7:0x210D,13:0x2115,15:0x2119,16:0x211A,17:0x211D,25:0x2124})[i]||0x1D538+i), '黒板太字 '+c, '\\mathbb{'+c+'}']),['ℒ','カリグラフィー','\\mathcal{L}'],['𝔤','フラクトゥール','\\mathfrak{g}'],['𝐯','太字ベクトル','\\mathbf{v}'],['v⃗','ベクトル','\\vec{v}'],['â','ハット','\\hat{a}'],['x̄','バー','\\bar{x}']]],
+      ['集合・論理', symbolPairs('∈:in|∉:notin|∋:ni|⊂:subset|⊆:subseteq|⊃:supset|⊇:supseteq|∪:cup|∩:cap|∅:emptyset|∀:forall|∃:exists|∄:nexists|¬:neg|∧:land|∨:lor|∖:setminus|⊥:bot|⊤:top')],
+      ['解析・微積分・物理', [...symbolPairs('∂:partial|∇:nabla|∞:infty|∑:sum|∏:prod|∫:int|∬:iint|∭:iiint|∮:oint|ℏ:hbar|ℓ:ell|ℜ:Re|ℑ:Im|∠:angle|⊥:perp|∥:parallel|′:prime|°:circ'),['lim','極限','\\lim_{x\\to 0}'],['log','対数','\\log'],['sin','正弦','\\sin'],['cos','余弦','\\cos'],['tan','正接','\\tan']]],
+      ['矢印・関係・特殊記号', symbolPairs('→:to|←:leftarrow|↔:leftrightarrow|⇒:Rightarrow|⇐:Leftarrow|⇔:Leftrightarrow|↦:mapsto|↑:uparrow|↓:downarrow|↗:nearrow|↘:searrow|⟶:longrightarrow|∴:therefore|∵:because|…:ldots|⋯:cdots|⋮:vdots|⋱:ddots|★:star|†:dagger|‡:ddagger|♯:sharp|♭:flat')],
+      ['括弧・行列・その他', [['( )','丸括弧','\\left( x \\right)'],['[ ]','角括弧','\\left[ x \\right]'],['{ }','波括弧','\\left\\{ x \\right\\}'],['⟨ ⟩','内積','\\langle x,y\\rangle'],['|x|','絶対値','\\left|x\\right|'],['‖x‖','ノルム','\\left\\|x\\right\\|'],['行列','行列',examples.matrix],['cases','場合分け','\\begin{cases} x & x>0 \\\\ 0 & x\\leq 0 \\end{cases}']]]
+    ];
     const guideGroups = [
       ['式の形', templates.map(({ name, keywords, fields, toTeX }) => [name, toTeX(fields.map(([, sample]) => sample)), keywords])],
-      ['記号', [...quickSymbols, ...additionalSymbols].map(([glyph, name, code, keywords]) => [name + ' ' + glyph, code, keywords])],
+      ...symbolGroups.map(([group, symbols]) => [group, symbols.map(([glyph,name,code,keywords]) => [name+' '+glyph,code,keywords||group])]),
       ['よく使う式', [
         ['積分', '\\int_{a}^{b} f(x)\\,dx', 'せきぶん インテグラル'],
         ['総和', '\\sum_{k=1}^{n} k', 'そうわ シグマ 合計'],
@@ -1279,11 +1310,66 @@
       key.addEventListener('click', () => openTemplate(template));
       document.getElementById('template-keys').append(key);
     }
-    for (const [glyph, label, code] of quickSymbols) {
-      const key = makeMathKey(glyph, label, false);
-      key.addEventListener('click', () => insertTeX(symbolTeX(code), insertionRange()));
-      document.getElementById('symbol-keys').append(key);
+    for (const [group, symbols] of symbolGroups) {
+      const section = document.createElement('details'); section.className = 'key-group'; section.style.marginBottom = '5px';
+      const heading = document.createElement('summary'); heading.textContent = group;
+      const keys = document.createElement('div'); keys.className = 'symbol-keys';
+      for (const [glyph, label, code] of symbols) {
+        const key = makeMathKey(glyph, label, false);
+        key.addEventListener('click', () => insertTeX(symbolTeX(code), insertionRange())); keys.append(key);
+      }
+      section.append(heading, keys); document.getElementById('symbol-keys').append(section);
     }
+    // Handwriting stays entirely on the device. Shape matching is deliberately
+    // editable: each detected symbol exposes alternative candidates.
+    (() => {
+      const canvas = document.getElementById('ink-canvas'), ctx = canvas.getContext('2d');
+      const result = document.getElementById('ink-result'), status = document.getElementById('ink-status'), candidateBox = document.getElementById('ink-candidates');
+      let strokes = [], active = null, pointer = null, model = null;
+      const draw = () => {
+        ctx.clearRect(0,0,canvas.width,canvas.height);
+        ctx.fillStyle = '#fff'; ctx.fillRect(0,0,canvas.width,canvas.height);
+        ctx.strokeStyle = '#eeeaf6'; ctx.lineWidth = 1;
+        for(let y=40;y<canvas.height;y+=40){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(canvas.width,y);ctx.stroke();}
+        ctx.strokeStyle = ctx.fillStyle = '#252039'; ctx.lineWidth = 6; ctx.lineJoin = ctx.lineCap = 'round';
+        for(const s of strokes){ctx.beginPath();ctx.moveTo(s[0].x,s[0].y);for(const p of s)ctx.lineTo(p.x,p.y);ctx.stroke();if(s.length===1){ctx.beginPath();ctx.arc(s[0].x,s[0].y,3,0,Math.PI*2);ctx.fill();}}
+      };
+      const point = e => {const b=canvas.getBoundingClientRect();return {x:(e.clientX-b.left)*canvas.width/b.width,y:(e.clientY-b.top)*canvas.height/b.height};};
+      canvas.addEventListener('pointerdown',e=>{if(pointer!==null)return;e.preventDefault();pointer=e.pointerId;canvas.setPointerCapture(pointer);active=[point(e)];strokes.push(active);draw();});
+      canvas.addEventListener('pointermove',e=>{if(e.pointerId!==pointer||!active)return;e.preventDefault();active.push(point(e));draw();});
+      const finish=e=>{if(e.pointerId!==pointer)return;active=null;pointer=null;draw();};
+      canvas.addEventListener('pointerup',finish);canvas.addEventListener('pointercancel',finish);canvas.addEventListener('lostpointercapture',finish);
+      const resetResult=()=>{candidateBox.replaceChildren();result.value='';status.textContent='描いた数式を認識できます。';};
+      document.getElementById('ink-undo').onclick=()=>{if(pointer===null){strokes.pop();draw();resetResult();}};
+      document.getElementById('ink-clear').onclick=()=>{if(pointer===null){strokes=[];draw();resetResult();}};
+      const bounds = ss => {const p=ss.flat();return {l:Math.min(...p.map(v=>v.x)),r:Math.max(...p.map(v=>v.x)),t:Math.min(...p.map(v=>v.y)),b:Math.max(...p.map(v=>v.y))};};
+      const scratch=document.createElement('canvas');scratch.width=scratch.height=40;const sc=scratch.getContext('2d',{willReadFrequently:true});
+      const fontCanvas=document.createElement('canvas');fontCanvas.width=fontCanvas.height=128;const fc=fontCanvas.getContext('2d',{willReadFrequently:true});
+      const features = () => {const pixels=sc.getImageData(0,0,40,40).data,a=[];for(let y=0;y<40;y+=2)for(let x=0;x<40;x+=2){let n=0;for(let j=0;j<2;j++)for(let i=0;i<2;i++)n+=pixels[((y+j)*40+x+i)*4+3]/255;a.push(n/4);}return a;};
+      const norm = (w,h) => {const k=30/Math.max(w,h,1);return {k,x:(40-w*k)/2,y:(40-h*k)/2};};
+      function strokeFeature(ss){const b=bounds(ss),w=b.r-b.l,h=b.b-b.t,{k,x,y}=norm(w,h);sc.clearRect(0,0,40,40);sc.lineWidth=2.5;sc.lineCap=sc.lineJoin='round';sc.strokeStyle=sc.fillStyle='#000';for(const s of ss){sc.beginPath();s.forEach((p,i)=>{const px=x+(p.x-b.l)*k,py=y+(p.y-b.t)*k;i?sc.lineTo(px,py):sc.moveTo(px,py);});sc.stroke();if(s.length===1){sc.beginPath();sc.arc(x+(s[0].x-b.l)*k,y+(s[0].y-b.t)*k,1.5,0,7);sc.fill();}}return features();}
+      function fontFeature(glyph,font){fc.clearRect(0,0,128,128);fc.font=font;fc.textAlign='center';fc.textBaseline='middle';fc.fillText(glyph,64,64);const data=fc.getImageData(0,0,128,128).data;let l=128,t=128,r=0,b=0;for(let y=0;y<128;y++)for(let x=0;x<128;x++)if(data[(y*128+x)*4+3]>60){l=Math.min(l,x);r=Math.max(r,x);t=Math.min(t,y);b=Math.max(b,y);}if(l>r)return null;const w=r-l+1,h=b-t+1,{k,x,y}=norm(w,h);sc.clearRect(0,0,40,40);sc.drawImage(fontCanvas,l,t,w,h,x,y,w*k,h*k);return features();}
+      const labels=[...Array.from('0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+-=<>()[].,!',g=>[g,g]),...symbolPairs('×:times|÷:div|±:pm|≠:ne|≤:leq|≥:geq|∞:infty|∫:int|∑:sum|√:sqrt|α:alpha|β:beta|γ:gamma|δ:delta|θ:theta|λ:lambda|μ:mu|π:pi|ρ:rho|σ:sigma|φ:phi|ω:omega|∂:partial|∇:nabla|→:to').map(([g,n,c])=>[g,c])];
+      function makeModel(){const list=[];for(const [glyph,code] of labels)for(const font of ['72px Arial','italic 72px Georgia','72px Times New Roman','72px cursive']){const f=fontFeature(glyph,font);if(f)list.push({glyph,code:code==='\\sqrt'?'\\sqrt{}':code,f});}
+        const paths={
+          '0':'5,0 1,3 0,9 2,15 6,17 10,14 12,8 10,2 5,0','1':'0,4 5,0 5,17','2':'0,4 2,0 7,0 10,4 8,8 0,17 11,17','3':'0,1 8,0 10,3 6,8 10,10 10,14 7,17 0,16','4':'8,0 0,11 12,11;8,0 8,17','5':'10,0 1,0 0,8 7,7 10,10 9,15 5,17 0,15','6':'9,0 4,2 1,7 0,13 3,17 8,17 11,13 8,9 2,9','7':'0,0 11,0 3,17','8':'5,0 1,2 1,5 10,12 10,15 6,17 2,16 0,12 9,4 8,1 5,0','9':'9,9 4,10 0,7 1,2 5,0 10,2 11,8 9,14 5,17','x':'0,0 11,12;11,0 0,12','+':'0,6 12,6;6,0 6,12','=':'0,3 12,3;0,9 12,9','-':'0,0 12,0','(':'7,0 3,4 1,9 3,14 7,18',')':'1,0 5,4 7,9 5,14 1,18','<':'12,0 0,7 12,14','>':'0,0 12,7 0,14','√':'0,8 3,10 6,16 10,0 20,0','a':'10,3 6,1 2,3 0,8 3,12 7,11 10,6;10,0 10,12','b':'0,0 0,17 0,7 5,5 10,8 10,13 6,17 0,15','c':'10,2 6,0 2,2 0,6 1,10 5,12 10,10','y':'0,0 4,8 8,8;11,0 8,10 3,17','z':'0,0 11,0 0,12 11,12','f':'10,0 6,0 3,4 3,17;0,7 9,7'};
+        for(const [glyph,path] of Object.entries(paths)){const ss=path.split(';').map(s=>s.split(' ').map(p=>{const [x,y]=p.split(',').map(Number);return{x,y};}));list.push({glyph,code:glyph==='√'?'\\sqrt{}':glyph,f:strokeFeature(ss)});}return list;}
+      // Add actual pen-like paths for common operators, which are often drawn
+      // with different proportions than printed fonts.
+      function rank(ss){const b=bounds(ss),w=b.r-b.l,h=b.b-b.t;const f=strokeFeature(ss);if(!model)model=makeModel();const scores=new Map();for(const m of model){let overlap=0,total=0;for(let i=0;i<f.length;i++){overlap+=Math.min(f[i],m.f[i]);total+=Math.max(f[i],m.f[i]);}const score=1-overlap/Math.max(total,1);if(!scores.has(m.code)||scores.get(m.code).score>score)scores.set(m.code,{...m,score});}const ranked=[...scores.values()].sort((a,b)=>a.score-b.score);const add=(glyph,code)=>{const idx=ranked.findIndex(v=>v.code===code);if(idx>=0)ranked.splice(idx,1);ranked.unshift({glyph,code,score:0});};if(w>3*h&&w>10){add('-','-');if(ss.length===2)add('=','=');}else if(h>5*w&&h>12)add('1','1');else if(w<9&&h<9)add('.','.');return ranked.slice(0,5);}
+      function segment(ss){const sorted=ss.map(s=>({s,b:bounds([s])})).sort((a,b)=>a.b.l-b.b.l);const groups=[];for(const item of sorted){const last=groups.at(-1);if(last&&item.b.l<=last.b.r+3){last.ss.push(item.s);last.b=bounds(last.ss);}else groups.push({ss:[item.s],b:item.b});}return groups;}
+      const detected=[];
+      function parse(ss,depth=0){if(!ss.length)return ()=>'';const box=bounds(ss);
+        // A long horizontal stroke with ink above and below is a fraction bar.
+        if(depth<4){for(const bar of ss){const b=bounds([bar]);const width=b.r-b.l;if(width<35||b.b-b.t>Math.max(8,width*.12)||width<(box.r-box.l)*.7)continue;const rest=ss.filter(s=>s!==bar),above=rest.filter(s=>bounds([s]).b<b.t+3),below=rest.filter(s=>bounds([s]).t>b.b-3);if(above.length&&below.length&&above.length+below.length===rest.length){const a=parse(above,depth+1),d=parse(below,depth+1);return ()=>'\\frac{'+a()+'}{'+d()+'}';}}}
+        const groups=segment(ss);const heights=groups.map(g=>g.b.b-g.b.t).filter(h=>h>12).sort((a,b)=>a-b);const typical=heights.length?heights[Math.floor(heights.length*.7)]:30;let baseline=Math.max(...groups.map(g=>g.b.b));const items=groups.map(g=>{const choices=rank(g.ss),entry={choices,value:choices[0].code};detected.push(entry);return {entry,super:g.b.b<baseline-typical*.35&&g.b.b-g.b.t<typical*.85};});
+        return ()=>{let out='',superOpen=false;for(const [i,item] of items.entries()){const sup=i>0&&item.super;if(sup&&!superOpen){out+='^{';superOpen=true;}if(!sup&&superOpen){out+='}';superOpen=false;}out+=symbolTeX(item.entry.value);}return out+(superOpen?'}':'');};
+      }
+      document.getElementById('ink-recognize').onclick=()=>{if(!strokes.length){status.textContent='まず数式を書いてください。';return;}if(pointer!==null)return;detected.length=0;candidateBox.replaceChildren();const serialize=parse(strokes);result.value=serialize();for(const [i,entry] of detected.entries()){const select=document.createElement('select');select.className='guide-button';select.setAttribute('aria-label',`${i+1}番目の記号候補`);for(const opt of entry.choices){const o=document.createElement('option');o.value=opt.code;o.textContent=opt.glyph;select.append(o);}select.onchange=()=>{entry.value=select.value;result.value=serialize();};candidateBox.append(select);}status.textContent='認識候補を確認し、必要なら選択欄やTeXを修正してください。';};
+      document.getElementById('ink-insert').onclick=()=>{if(result.value.trim())insertTeX(result.value,insertionRange());};
+      document.getElementById('ink-replace').onclick=()=>{if(result.value.trim())insertTeX(result.value,{start:0,end:formula.value.length});};
+      draw();
+    })();
     templateForm.addEventListener('submit', event => {
       event.preventDefault();
       const inputs = [...templateFields.querySelectorAll('input')];
