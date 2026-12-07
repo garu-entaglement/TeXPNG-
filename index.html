@@ -243,6 +243,18 @@
     .key-group[open] summary { border-bottom: 1px solid #eeeaf6; }
     .key-group > div { padding: 8px; }
     .key-group .symbol-keys { grid-template-columns: repeat(auto-fit, minmax(48px, 1fr)); }
+    .guide-content { min-width: 0; }
+    .category-nav { display: flex; align-items: center; gap: 4px; min-width: 0; }
+    .category-scroll { flex: 0 0 30px; border: 0; border-radius: 6px; background: var(--pale); color: var(--accent); height: 34px; font-size: 20px; }
+    .category-tabs { display: flex; flex: 1; min-width: 0; gap: 5px; overflow-x: auto; scrollbar-width: thin; padding: 3px 2px 6px; scroll-behavior: smooth; }
+    .category-tab { flex: 0 0 auto; border: 1px solid transparent; border-radius: 7px; padding: 7px 12px; background: #f5f3fa; color: var(--muted); font-size: 12px; font-weight: 650; line-height: 1.4; white-space: nowrap; }
+    .category-tab[aria-selected="true"] { background: var(--pale); color: var(--accent); border-color: #cfc4f5; font-weight: 750; }
+    .category-pane { padding-top: 8px; max-height: 220px; overflow-y: auto; }
+    .guide-search-row { display: flex; justify-content: flex-end; margin-top: 7px; }
+    .guide-search-row .guide-button { min-height: 30px; }
+    .input-mode { display: inline-flex; align-items: center; border: 1px solid #e0dbee; border-radius: 8px; padding: 3px; gap: 3px; background: #eeebf6; }
+    .mode-button { border: 0; background: transparent; color: var(--muted); border-radius: 5px; padding: 6px 12px; font: 650 12px/1.4 system-ui, sans-serif; }
+    .mode-button[aria-pressed="true"] { background: #fff; color: var(--accent); box-shadow: 0 1px 4px #29233a16; }
     .hand-panel { padding: 10px; }
     #ink-canvas { display: block; width: 100%; height: auto; border: 1px solid #dcd5ed; border-radius: 8px; background: #fff; touch-action: none; cursor: crosshair; }
     .ink-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
@@ -749,12 +761,23 @@
             <span class="heading-icon" aria-hidden="true">&lt;/&gt;</span>
             <label for="formula">TeX入力</label>
           </h2>
-          <button type="button" class="guide-button" id="open-guide" aria-haspopup="dialog">書き方ガイド</button>
+          <div class="input-mode" role="group" aria-label="入力方式"><button type="button" id="mode-type" class="mode-button" aria-pressed="true">⌨ 入力</button><button type="button" id="mode-hand" class="mode-button" aria-pressed="false">✎ 手書き</button></div>
         </div>
-        <div class="formula-tools">
-          <details class="key-group"><summary>式の形・テンプレート</summary><div class="template-keys" id="template-keys" role="group" aria-label="式の形を選ぶ"></div></details>
-          <div id="symbol-keys"></div>
-          <details class="key-group"><summary>✎ 手書き数式からTeXへ</summary><div class="hand-panel">
+        <div class="formula-tools" id="typed-tools">
+          <details class="key-group"><summary>TeX入力補助・書き方ガイド</summary><div class="guide-content">
+            <div class="category-nav"><button type="button" class="category-scroll" id="category-prev" aria-label="前のカテゴリ">‹</button><div class="category-tabs" id="category-tabs" role="tablist" aria-label="記号カテゴリ"></div><button type="button" class="category-scroll" id="category-next" aria-label="次のカテゴリ">›</button></div>
+            <div id="template-pane" class="category-pane" role="tabpanel"><div class="template-keys" id="template-keys" role="group" aria-label="式の形を選ぶ"></div></div>
+            <div id="symbol-keys"></div>
+            <div class="guide-search-row"><button type="button" class="guide-button" id="open-guide" aria-haspopup="dialog">記号・書き方を検索</button></div>
+          </div></details>
+        </div>
+        <div class="editor-area">
+          <div class="editor-toolbar" id="typed-toolbar">
+            <span>TeX</span>
+            <button type="button" class="clear-button" id="clear">クリア</button>
+          </div>
+          <textarea id="formula" placeholder="たとえば x + 2 = 5" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" maxlength="4000"></textarea>
+          <div class="hand-panel" id="hand-panel" hidden>
             <p class="ink-hint">マウス・指・ペンで、記号を少し離して書いてください。簡易認識なので候補を確認して修正できます。</p>
             <canvas id="ink-canvas" width="900" height="340" aria-label="手書き入力欄"></canvas>
             <div class="ink-actions"><button type="button" class="guide-button" id="ink-undo">一画戻す</button><button type="button" class="guide-button" id="ink-clear">消去</button><button type="button" class="guide-button" id="ink-recognize">数式を認識</button></div>
@@ -762,17 +785,10 @@
             <div id="ink-candidates"></div>
             <textarea id="ink-result" aria-label="認識したTeX" placeholder="認識結果をここで修正できます" spellcheck="false"></textarea>
             <div class="ink-actions"><button type="button" class="guide-button" id="ink-insert">カーソル位置に挿入</button><button type="button" class="guide-button" id="ink-replace">入力欄を置換</button></div>
-          </div></details>
-        </div>
-        <div class="editor-area">
-          <div class="editor-toolbar">
-            <span>TeX</span>
-            <button type="button" class="clear-button" id="clear">クリア</button>
           </div>
-          <textarea id="formula" placeholder="たとえば x + 2 = 5" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" maxlength="4000"></textarea>
         </div>
         <p class="editor-feedback" id="editor-feedback" role="status" hidden></p>
-        <div class="panel-footer examples" role="group" aria-label="入力例">
+        <div class="panel-footer examples" id="typed-examples" role="group" aria-label="入力例">
           <span class="example-label">入力例</span>
           <button type="button" class="example" data-example="fraction" aria-label="分数の足し算の入力例">分数</button>
           <button type="button" class="example" data-example="integral">積分</button>
@@ -1310,16 +1326,43 @@
       key.addEventListener('click', () => openTemplate(template));
       document.getElementById('template-keys').append(key);
     }
+    const categoryTabs = document.getElementById('category-tabs');
+    const categoryPanes = [document.getElementById('template-pane')];
+    const categoryNames = ['式の形', '演算', 'ギリシャ小', 'ギリシャ大', '黒板太字', '集合・論理', '解析・物理', '特殊記号', '括弧・行列'];
     for (const [group, symbols] of symbolGroups) {
-      const section = document.createElement('details'); section.className = 'key-group'; section.style.marginBottom = '5px';
-      const heading = document.createElement('summary'); heading.textContent = group;
-      const keys = document.createElement('div'); keys.className = 'symbol-keys';
+      const section = document.createElement('div'); section.className = 'category-pane'; section.setAttribute('role', 'tabpanel'); section.hidden = true;
+      const keys = document.createElement('div'); keys.className = 'symbol-keys'; keys.setAttribute('aria-label', group);
       for (const [glyph, label, code] of symbols) {
         const key = makeMathKey(glyph, label, false);
         key.addEventListener('click', () => insertTeX(symbolTeX(code), insertionRange())); keys.append(key);
       }
-      section.append(heading, keys); document.getElementById('symbol-keys').append(section);
+      section.append(keys); document.getElementById('symbol-keys').append(section); categoryPanes.push(section);
     }
+    let selectedCategory = 0;
+    const categoryButtons = categoryNames.map((name, i) => {
+      const button = document.createElement('button'); button.type = 'button'; button.className = 'category-tab'; button.textContent = name;
+      button.id = `category-tab-${i}`; button.setAttribute('role', 'tab'); button.setAttribute('aria-selected', String(i === 0)); button.tabIndex = i === 0 ? 0 : -1;
+      const pane = categoryPanes[i]; pane.id = `category-pane-${i}`; pane.setAttribute('aria-labelledby', button.id); button.setAttribute('aria-controls', pane.id);
+      button.onclick = () => selectCategory(i); categoryTabs.append(button); return button;
+    });
+    function selectCategory(index, focus = false) {
+      selectedCategory = (index + categoryButtons.length) % categoryButtons.length;
+      categoryButtons.forEach((button, i) => {const selected = i === selectedCategory; button.setAttribute('aria-selected', String(selected)); button.tabIndex = selected ? 0 : -1; categoryPanes[i].hidden = !selected;});
+      const button = categoryButtons[selectedCategory]; const left = button.offsetLeft - categoryTabs.offsetLeft;
+      if (left < categoryTabs.scrollLeft || left + button.offsetWidth > categoryTabs.scrollLeft + categoryTabs.clientWidth) categoryTabs.scrollTo({left: Math.max(0, left - categoryTabs.clientWidth/2 + button.offsetWidth/2), behavior:'smooth'});
+      if(focus) button.focus({preventScroll:true});
+    }
+    document.getElementById('category-prev').onclick = () => selectCategory(selectedCategory - 1);
+    document.getElementById('category-next').onclick = () => selectCategory(selectedCategory + 1);
+    categoryTabs.addEventListener('keydown', event => {if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {event.preventDefault();selectCategory(selectedCategory + (event.key === 'ArrowRight' ? 1 : -1), true);}});
+    function setInputMode(handwriting) {
+      document.getElementById('mode-type').setAttribute('aria-pressed', String(!handwriting));
+      document.getElementById('mode-hand').setAttribute('aria-pressed', String(handwriting));
+      for (const id of ['typed-tools','typed-toolbar','formula','typed-examples']) document.getElementById(id).hidden = handwriting;
+      document.getElementById('hand-panel').hidden = !handwriting;
+    }
+    document.getElementById('mode-type').onclick = () => setInputMode(false);
+    document.getElementById('mode-hand').onclick = () => setInputMode(true);
     // Handwriting stays entirely on the device. Shape matching is deliberately
     // editable: each detected symbol exposes alternative candidates.
     (() => {
@@ -1366,8 +1409,8 @@
         return ()=>{let out='',superOpen=false;for(const [i,item] of items.entries()){const sup=i>0&&item.super;if(sup&&!superOpen){out+='^{';superOpen=true;}if(!sup&&superOpen){out+='}';superOpen=false;}out+=symbolTeX(item.entry.value);}return out+(superOpen?'}':'');};
       }
       document.getElementById('ink-recognize').onclick=()=>{if(!strokes.length){status.textContent='まず数式を書いてください。';return;}if(pointer!==null)return;detected.length=0;candidateBox.replaceChildren();const serialize=parse(strokes);result.value=serialize();for(const [i,entry] of detected.entries()){const select=document.createElement('select');select.className='guide-button';select.setAttribute('aria-label',`${i+1}番目の記号候補`);for(const opt of entry.choices){const o=document.createElement('option');o.value=opt.code;o.textContent=opt.glyph;select.append(o);}select.onchange=()=>{entry.value=select.value;result.value=serialize();};candidateBox.append(select);}status.textContent='認識候補を確認し、必要なら選択欄やTeXを修正してください。';};
-      document.getElementById('ink-insert').onclick=()=>{if(result.value.trim())insertTeX(result.value,insertionRange());};
-      document.getElementById('ink-replace').onclick=()=>{if(result.value.trim())insertTeX(result.value,{start:0,end:formula.value.length});};
+      document.getElementById('ink-insert').onclick=()=>{if(result.value.trim()&&insertTeX(result.value,insertionRange()))setInputMode(false);};
+      document.getElementById('ink-replace').onclick=()=>{if(result.value.trim()&&insertTeX(result.value,{start:0,end:formula.value.length}))setInputMode(false);};
       draw();
     })();
     templateForm.addEventListener('submit', event => {
