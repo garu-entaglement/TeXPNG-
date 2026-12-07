@@ -265,6 +265,7 @@
     .ink-ai-button:hover { background: var(--accent-hover); color: #fff; }
     .ink-actions button:disabled { opacity: .5; cursor: default; }
     .ink-ai-progress { width: 100%; height: 8px; accent-color: var(--accent); display: block; }
+    .ink-ai-error { font: 11px/1.6 var(--mono); color: #963348; overflow-wrap: anywhere; white-space: pre-wrap; user-select: text; margin: 5px 0; }
 
     .preview-stage {
       flex: 1;
@@ -787,6 +788,7 @@
             <div class="ink-actions"><button type="button" class="guide-button" id="ink-undo">一画戻す</button><button type="button" class="guide-button" id="ink-clear">消去</button><button type="button" class="guide-button ink-ai-button" id="ink-ai">✦ AI認識</button><button type="button" class="guide-button" id="ink-recognize">軽量認識</button><button type="button" class="guide-button" id="ink-ai-cancel" hidden>中止</button></div>
             <p class="ink-hint" id="ink-ai-status" role="status">AIは初回のみモデル約390MBをダウンロード。Wi-Fi推奨。数式画像は端末内で処理します。</p>
             <progress class="ink-ai-progress" id="ink-ai-progress" aria-label="AIモデルの読み込み状況" max="100" hidden></progress>
+            <details id="ink-ai-error-details" hidden><summary class="ink-hint">エラーの詳細</summary><p class="ink-ai-error" id="ink-ai-error"></p></details>
             <p class="ink-hint" id="ink-status" role="status">軽量認識はネット接続不要です。</p>
             <div id="ink-candidates"></div>
             <div class="ink-actions" id="ink-learning" hidden><button type="button" class="guide-button" id="ink-learn">修正した字形を学習</button><button type="button" class="guide-button" id="ink-forget">学習をリセット</button></div>
@@ -1378,10 +1380,24 @@
       const result = document.getElementById('ink-result'), status = document.getElementById('ink-status'), candidateBox = document.getElementById('ink-candidates');
       let strokes = [], active = null, pointer = null, model = null;
       const aiButton=document.getElementById('ink-ai'), aiCancel=document.getElementById('ink-ai-cancel'), aiStatus=document.getElementById('ink-ai-status'), aiProgress=document.getElementById('ink-ai-progress');
+      const aiErrorDetails=document.getElementById('ink-ai-error-details'),aiError=document.getElementById('ink-ai-error');
       const aiInitial='AIは初回のみモデル約390MBをダウンロード。Wi-Fi推奨。数式画像は端末内で処理します。';
       let aiWorker=null,aiBusy=false,aiReady=false,requestId=0,workerUrl=null;
       function aiWorkerMain(){
         let recognizer=null,RawImage=null,loading=null;
+        // This repository contains a decoder without a KV cache, not a merged
+        // decoder. Older Transformers.js loaders can still request the merged
+        // file by convention. Resolve only this model's known filename alias.
+        const nativeFetch=self.fetch.bind(self);
+        self.fetch=(input,init)=>{
+          const url=typeof input==='string'?input:input instanceof URL?input.href:input?.url;
+          const prefix='https://huggingface.co/onnx-community/latex_finetuned-ONNX/resolve/';
+          if(typeof url==='string'&&url.startsWith(prefix)&&/\/onnx\/decoder_model_merged(?:_quantized|_int8|_uint8|_q4|_fp16|_q4f16|_bnb4)?\.onnx(?:\?|$)/.test(url)){
+            const actual=url.replace('/onnx/decoder_model_merged','/onnx/decoder_model');
+            return nativeFetch(input instanceof Request?new Request(actual,input):actual,init);
+          }
+          return nativeFetch(input,init);
+        };
         async function load(){
           if(recognizer)return recognizer;
           if(!loading)loading=(async()=>{
@@ -1412,7 +1428,7 @@
         };
       }
       function setAiBusy(busy){aiBusy=busy;aiCancel.hidden=!busy;aiButton.disabled=busy;result.readOnly=busy;for(const id of ['ink-undo','ink-clear','ink-recognize','ink-insert','ink-replace','ink-learn','ink-forget'])document.getElementById(id).disabled=busy;canvas.style.cursor=busy?'wait':'crosshair';if(!busy)aiProgress.hidden=true;}
-      function disposeAI(message=aiInitial){requestId++;if(aiWorker)aiWorker.terminate();if(workerUrl)URL.revokeObjectURL(workerUrl);aiWorker=null;workerUrl=null;aiReady=false;aiProgress.removeAttribute('value');setAiBusy(false);aiStatus.textContent=message;}
+      function disposeAI(message=aiInitial,error=''){requestId++;if(aiWorker)aiWorker.terminate();if(workerUrl)URL.revokeObjectURL(workerUrl);aiWorker=null;workerUrl=null;aiReady=false;aiProgress.removeAttribute('value');setAiBusy(false);aiStatus.textContent=message;aiError.textContent=error;aiErrorDetails.hidden=!error;aiErrorDetails.open=!!error;}
       function createAI(){
         if(aiWorker)return aiWorker;
         const workerSource='('+aiWorkerMain.toString()+')();';workerUrl=URL.createObjectURL(new Blob([workerSource],{type:'text/javascript'}));
@@ -1436,9 +1452,9 @@
             if(!latex||latex.length>formula.maxLength){disposeAI('AIの結果が空、または長すぎます。式を短くして再試行してください。');return;}
             result.value=latex;candidateBox.replaceChildren();learning.hidden=true;detected.length=0;status.textContent='AI認識結果です。TeXを確認して、必要に応じて修正してください。';aiStatus.textContent='✦ AI認識完了';setAiBusy(false);
           }
-          if(m.type==='error'){console.warn('Math OCR:',m.message);disposeAI('AI認識に失敗しました。ネット接続・空き容量を確認して再試行するか、軽量認識を使ってください。');}
+          if(m.type==='error'){console.warn('Math OCR:',m.message);const missing=/Could not locate file/i.test(m.message);disposeAI(missing?'AIモデルのファイルを取得できませんでした。下のエラー詳細を確認してください。':'AI認識に失敗しました。再試行するか、軽量認識を使ってください。',m.message);}
         };
-        w.onerror=e=>{if(aiWorker===w){console.warn('Math OCR worker:',e.message);disposeAI('AIを起動できませんでした。最新版のChrome・Edgeで再試行するか、軽量認識を使ってください。');}};
+        w.onerror=e=>{if(aiWorker===w){console.warn('Math OCR worker:',e.message);disposeAI('AIを起動できませんでした。最新版のChrome・Edgeで再試行するか、軽量認識を使ってください。',e.message||'Worker起動エラー');}};
         return w;
       }
       function aiImage(){
@@ -1451,7 +1467,7 @@
         for(const s of strokes){g.beginPath();s.forEach((p,i)=>{const px=x+(p.x-b.l)*scale,py=y+(p.y-b.t)*scale;i?g.lineTo(px,py):g.moveTo(px,py);});g.stroke();if(s.length===1){g.beginPath();g.arc(x+(s[0].x-b.l)*scale,y+(s[0].y-b.t)*scale,g.lineWidth/2,0,Math.PI*2);g.fill();}}
         const rgba=g.getImageData(0,0,width,height).data,pixels=new Uint8ClampedArray(width*height*3);for(let i=0,j=0;i<rgba.length;i+=4,j+=3){pixels[j]=rgba[i];pixels[j+1]=rgba[i+1];pixels[j+2]=rgba[i+2];}return {pixels:pixels.buffer,width,height};
       }
-      aiButton.onclick=()=>{if(aiBusy||pointer!==null)return;if(!strokes.length){status.textContent='まず数式を書いてください。';return;}try{setAiBusy(true);aiProgress.hidden=false;aiProgress.removeAttribute('value');aiStatus.textContent=aiReady?'AIが数式を認識中…':'AIを準備中… 初回はモデルのダウンロードが必要です。';const w=createAI(),image=aiImage(),id=++requestId;w.postMessage({type:'recognize',id,...image},[image.pixels]);}catch(e){console.warn('Math OCR:',e);disposeAI('AIの起動に失敗しました。軽量認識を利用できます。');}};
+      aiButton.onclick=()=>{if(aiBusy||pointer!==null)return;if(!strokes.length){status.textContent='まず数式を書いてください。';return;}try{aiErrorDetails.hidden=true;aiError.textContent='';setAiBusy(true);aiProgress.hidden=false;aiProgress.removeAttribute('value');aiStatus.textContent=aiReady?'AIが数式を認識中…':'AIを準備中… 初回はモデルのダウンロードが必要です。';const w=createAI(),image=aiImage(),id=++requestId;w.postMessage({type:'recognize',id,...image},[image.pixels]);}catch(e){console.warn('Math OCR:',e);disposeAI('AIの起動に失敗しました。軽量認識を利用できます。',String(e?.message||e));}};
       aiCancel.onclick=()=>disposeAI('AI認識を中止しました。再実行できます。');
       document.addEventListener('handwriting-mode',e=>{if(!e.detail&&aiWorker)disposeAI();});
       const draw = () => {
